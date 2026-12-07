@@ -155,3 +155,77 @@ async fn oauth_setup_without_client_id_still_uses_dcr() {
     let register_calls = mock.requests_to("/register").await;
     assert_eq!(register_calls.len(), 1);
 }
+
+fn authorize_scope(authorize_url: &str) -> Option<String> {
+    url::Url::parse(authorize_url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "scope")
+        .map(|(_, v)| v.into_owned())
+}
+
+/// No scopes configured: the authorize URL requests the resource's
+/// advertised `scopes_supported` (MCP scope selection), and the session
+/// keeps no user scopes so commit does not pin the defaults into config.
+#[tokio::test]
+async fn oauth_setup_without_scopes_requests_resource_scopes() {
+    let mock = MockOAuthServer::start().await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({ "name": "no-scopes", "url": mock.base_url() }))
+        .send()
+        .await
+        .expect("setup request failed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(
+        authorize_scope(authorize_url).as_deref(),
+        Some("mcp:read mcp:write")
+    );
+}
+
+/// Manual-credentials follow-up: the second authorize URL also falls back to
+/// the resource's advertised scopes.
+#[tokio::test]
+async fn oauth_setup_credentials_without_scopes_requests_resource_scopes() {
+    let mock = MockOAuthServer::start().await;
+    mock.set_dcr_response(common::mock_oauth_server::DcrResponseMode::Error(
+        axum::http::StatusCode::BAD_REQUEST,
+        "registration disabled".into(),
+    ))
+    .await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let body: Value = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({ "name": "manual-later", "url": mock.base_url() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = body["session_id"].as_str().expect("session_id").to_string();
+
+    let resp = client
+        .post(format!(
+            "http://{}/api/oauth/setup/{}/credentials",
+            addr, session_id
+        ))
+        .json(&json!({ "client_id": "manual-cid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(
+        authorize_scope(authorize_url).as_deref(),
+        Some("mcp:read mcp:write")
+    );
+}

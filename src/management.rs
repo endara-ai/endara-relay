@@ -3326,11 +3326,7 @@ async fn oauth_setup(
         discovery::discover_resource_hints(&body.url, allow_insecure_oauth).await
     };
     let resource = hints.resource;
-    let scopes_str = Some(crate::token_manager::requested_scope(
-        scopes_str.as_deref(),
-        &hints.scopes,
-    ))
-    .filter(|s| !s.is_empty());
+    let resource_scopes = hints.scopes;
 
     setup_mgr
         .get_session_mut(&session_id, |s| {
@@ -3340,7 +3336,7 @@ async fn oauth_setup(
             s.oauth_server_url = Some(disc.auth_server_url.clone());
             s.issuer = Some(disc.issuer.clone());
             s.resource = resource.clone();
-            s.scopes = scopes_str.clone();
+            s.resource_scopes = resource_scopes.clone();
         })
         .await;
 
@@ -3481,7 +3477,8 @@ async fn oauth_setup(
 
             // Scope accumulation: union any previously-granted scopes (from a
             // persisted TokenSet for this name) with the requested scopes.
-            let requested_scope = scopes_str.clone().unwrap_or_default();
+            let requested_scope =
+                crate::token_manager::requested_scope(scopes_str.as_deref(), &resource_scopes);
             let prior_scope = if let Some(ref tm) = state.token_manager {
                 tm.load(&body.name)
                     .await
@@ -3593,7 +3590,7 @@ async fn oauth_setup_credentials(
             (
                 s.authorization_endpoint.clone(),
                 s.token_endpoint.clone(),
-                s.scopes.clone(),
+                crate::token_manager::requested_scope(s.scopes.as_deref(), &s.resource_scopes),
                 s.name.clone(),
                 s.issuer.clone(),
                 s.resource.clone(),
@@ -3668,7 +3665,7 @@ async fn oauth_setup_credentials(
 
     // Scope accumulation: union previously-granted scopes (from a persisted
     // TokenSet for this endpoint) with the requested scopes for step-up.
-    let requested_scope = scopes.clone().unwrap_or_default();
+    let requested_scope = scopes.clone();
     let prior_scope = if let Some(ref tm) = state.token_manager {
         tm.load(&name).await.ok().flatten().and_then(|t| t.scope)
     } else {

@@ -515,6 +515,9 @@ pub struct OAuthSetupSession {
     pub url: String,
     /// Requested scopes (space-separated string).
     pub scopes: Option<String>,
+    /// The resource's advertised `scopes_supported`, requested when `scopes`
+    /// is unset. Not persisted on commit, so later changes are picked up.
+    pub resource_scopes: Vec<String>,
     /// Tool prefix override (None = auto-derive from name).
     pub tool_prefix: Option<String>,
     /// Optional override for the advertised server type. When `Some(_)`, this
@@ -599,6 +602,7 @@ impl OAuthSetupManager {
             name,
             url,
             scopes,
+            resource_scopes: Vec::new(),
             tool_prefix,
             server_type_override,
             authorization_endpoint: None,

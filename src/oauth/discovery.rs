@@ -287,13 +287,25 @@ pub async fn fetch_protected_resource_metadata(
 /// endpoint whose authorization server is configured explicitly (so
 /// discovery skipped RFC 9728). Any failure means "no hints".
 pub async fn discover_resource_hints(resource_url: &str, allow_insecure: bool) -> ResourceHints {
-    let Ok(meta) = fetch_protected_resource_metadata(resource_url, allow_insecure).await else {
-        return ResourceHints::default();
+    let meta = match fetch_protected_resource_metadata(resource_url, allow_insecure).await {
+        Ok(meta) => meta,
+        Err(DiscoveryError::MetadataNotFound { .. }) => return ResourceHints::default(),
+        Err(e) => {
+            tracing::warn!(
+                endpoint = resource_url,
+                error = %e,
+                "Protected resource metadata unavailable; requesting no default scopes"
+            );
+            return ResourceHints::default();
+        }
     };
-    ResourceHints {
-        resource: validated_resource(&meta.resource, resource_url),
-        scopes: meta.scopes_supported,
-    }
+    let resource = validated_resource(&meta.resource, resource_url);
+    let scopes = if resource.is_some() {
+        meta.scopes_supported
+    } else {
+        Vec::new()
+    };
+    ResourceHints { resource, scopes }
 }
 
 /// The metadata's `resource` when it identifies `endpoint_url`, else `None`.
@@ -349,7 +361,11 @@ async fn discover_from_resource_metadata(
         .clone();
     let mut disc = discover_authorization_server(&auth_server_url, allow_insecure).await?;
     disc.resource = validated_resource(&resource_meta.resource, endpoint_url);
-    disc.resource_scopes = resource_meta.scopes_supported;
+    // RFC 9728 §3.3: a document that does not describe this endpoint must
+    // not be used, so its scopes are not either.
+    if disc.resource.is_some() {
+        disc.resource_scopes = resource_meta.scopes_supported;
+    }
     Ok(disc)
 }
 
@@ -1246,6 +1262,21 @@ mod tests {
             Some(format!("{base}/mcp").as_str())
         );
         assert_eq!(hints.scopes, vec!["mcp:read", "mcp:write"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mismatched_resource_metadata_yields_no_scopes() {
+        let (base, server) = spawn_monarch_like_fixture().await;
+        let disc = discover_oauth_server_from_metadata(
+            &format!("{base}/.well-known/oauth-protected-resource/mcp"),
+            &format!("{base}/other"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(disc.resource.is_none());
+        assert!(disc.resource_scopes.is_empty());
         server.abort();
     }
 

@@ -2206,7 +2206,7 @@ async fn oauth_callback(
     let client = reqwest::Client::builder()
         .user_agent(crate::adapter::USER_AGENT)
         .build()
-        .unwrap_or_default();
+        .expect("static OAuth code-exchange HTTP client config");
     let mut form_parts: Vec<(String, String)> = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code),
