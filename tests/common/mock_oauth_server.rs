@@ -222,7 +222,8 @@ async fn handle_protected_resource(State(state): State<MockState>) -> Json<Value
     record_simple(&state, "GET", "/.well-known/oauth-protected-resource", None).await;
     Json(json!({
         "resource": state.inner.base_url(),
-        "authorization_servers": [state.inner.base_url()]
+        "authorization_servers": [state.inner.base_url()],
+        "scopes_supported": ["mcp:read", "mcp:write"]
     }))
 }
 

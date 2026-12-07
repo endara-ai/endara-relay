@@ -145,6 +145,7 @@ pub async fn validate_and_resolve(
 /// pin cannot leak across calls to different hosts.
 pub fn build_pinned_client(target: &PinnedTarget) -> Result<Client, UrlGuardError> {
     Client::builder()
+        .user_agent(crate::adapter::USER_AGENT)
         .resolve_to_addrs(&target.host, &target.addrs)
         .timeout(Duration::from_secs(10))
         .build()

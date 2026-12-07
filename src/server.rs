@@ -2203,7 +2203,10 @@ async fn oauth_callback(
     }
 
     // Exchange authorization code for tokens
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .user_agent(crate::adapter::USER_AGENT)
+        .build()
+        .expect("static OAuth code-exchange HTTP client config");
     let mut form_parts: Vec<(String, String)> = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code),

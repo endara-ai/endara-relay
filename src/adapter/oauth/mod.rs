@@ -559,6 +559,7 @@ impl OAuthAdapterInner {
     ) -> HttpAdapter {
         let bearer = format!("Bearer {}", access_token);
         let client = Client::builder()
+            .user_agent(crate::adapter::USER_AGENT)
             .timeout(Duration::from_secs(30))
             .default_headers({
                 let mut headers = reqwest::header::HeaderMap::new();
@@ -2524,6 +2525,7 @@ impl OAuthAdapter {
                 inner_adapter: RwLock::new(None),
                 token_manager,
                 http_client: Client::builder()
+                    .user_agent(crate::adapter::USER_AGENT)
                     .timeout(REFRESH_HTTP_TIMEOUT)
                     .build()
                     .expect("static OAuth refresh HTTP client config"),
