@@ -47,7 +47,7 @@ pub struct BearerChallenge {
 /// Parse a `WWW-Authenticate` header value, returning `Some` only for a
 /// `Bearer` challenge (the only scheme the relay self-initiates on). Quoted
 /// `auth-param` values are unquoted and may contain commas; for a repeated
-/// param the first value wins.
+/// param the first value wins. Only the first challenge in the value is read.
 pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let trimmed = header.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bearer") {
@@ -65,6 +65,13 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let mut resource_metadata = None;
     let mut scope = None;
     for part in split_unquoted_commas(rest) {
+        let part = part.trim();
+        // A token followed by whitespace (`Bearer realm=...`) or a bare token
+        // (`Basic`) starts the next challenge; its params are not ours.
+        let key = part.split_once('=').map_or(part, |(k, _)| k).trim();
+        if key.contains(char::is_whitespace) || (!part.contains('=') && !part.is_empty()) {
+            break;
+        }
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().trim_matches('"').to_string();
@@ -561,6 +568,24 @@ mod tests {
     #[test]
     fn parse_bearer_duplicate_params_first_wins() {
         let c = parse_bearer_challenge(r#"Bearer scope="a", scope="b""#).unwrap();
+        assert_eq!(c.scope.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn parse_bearer_stops_at_next_challenge() {
+        let c = parse_bearer_challenge(
+            r#"Bearer resource_metadata="https://example.test/a", Bearer realm="b", scope="b:admin""#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.resource_metadata.as_deref(),
+            Some("https://example.test/a")
+        );
+        assert!(c.realm.is_none());
+        assert!(c.scope.is_none());
+
+        let c =
+            parse_bearer_challenge(r#"Bearer scope="a", DPoP algs="ES256", scope="b""#).unwrap();
         assert_eq!(c.scope.as_deref(), Some("a"));
     }
 
