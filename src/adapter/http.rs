@@ -382,6 +382,7 @@ impl HttpAdapter {
         }
 
         let client = Client::builder()
+            .user_agent(crate::adapter::USER_AGENT)
             .timeout(Duration::from_secs(config.timeout_secs))
             .default_headers(default_headers)
             .build()
@@ -1453,7 +1454,11 @@ impl HttpAdapter {
                 default_headers.insert(MCP_SESSION_ID_HEADER.clone(), val);
             }
         }
-        let client = match Client::builder().default_headers(default_headers).build() {
+        let client = match Client::builder()
+            .user_agent(crate::adapter::USER_AGENT)
+            .default_headers(default_headers)
+            .build()
+        {
             Ok(c) => c,
             Err(e) => {
                 debug!(error = %e, "GET listener: failed to build HTTP client; exiting");
@@ -4226,6 +4231,46 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         (base, handle)
+    }
+
+    /// Regression: some upstreams (Monarch Money behind Cloudflare) answer
+    /// `403 {"You":"Shall Not Pass"}` to any request without a `User-Agent`.
+    #[tokio::test]
+    async fn requests_carry_relay_user_agent() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        async fn mcp(headers: HeaderMap) -> axum::response::Response {
+            match headers.get("user-agent").and_then(|v| v.to_str().ok()) {
+                Some(ua) if !ua.is_empty() => {
+                    Json(json!({"jsonrpc": "2.0", "result": {"ua": ua}, "id": 1})).into_response()
+                }
+                _ => (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"You": "Shall Not Pass"})),
+                )
+                    .into_response(),
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/mcp", post(mcp)))
+                .await
+                .ok();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let adapter = HttpAdapter::new(HttpConfig::new(format!("{}/mcp", base)));
+        let result = adapter
+            .send_request("tools/list", None)
+            .await
+            .expect("request with a User-Agent must pass");
+        assert_eq!(result["ua"], crate::adapter::USER_AGENT);
+
+        server.abort();
     }
 
     /// A transport-level `Ok` whose envelope carries `isError: true` must be

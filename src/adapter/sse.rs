@@ -220,6 +220,7 @@ impl SseAdapter {
     pub fn new(config: SseConfig) -> Self {
         let default_headers = Self::build_header_map(&config.headers);
         let client = Client::builder()
+            .user_agent(crate::adapter::USER_AGENT)
             .timeout(Duration::from_secs(config.timeout_secs))
             .default_headers(default_headers)
             .build()
@@ -362,6 +363,7 @@ impl SseAdapter {
         // Build a long-lived GET request for SSE (no timeout for the stream itself)
         let sse_headers = Self::build_header_map(&self.config.headers);
         let sse_client = Client::builder()
+            .user_agent(crate::adapter::USER_AGENT)
             .default_headers(sse_headers)
             .build()
             .map_err(|e| AdapterError::ConnectionFailed(format_error_chain(&e)))?;

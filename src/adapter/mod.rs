@@ -11,6 +11,10 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
+/// Sent on every outbound HTTP request. reqwest sends none by default, and
+/// some upstreams (e.g. Cloudflare-fronted Monarch Money) reject that with 403.
+pub const USER_AGENT: &str = concat!("endara-relay/", env!("CARGO_PKG_VERSION"));
+
 /// Short, dedicated timeout for the upstream `server/discover` dialect probe.
 ///
 /// The probe must fail fast to the legacy `initialize` fallback when an upstream

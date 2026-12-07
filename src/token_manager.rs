@@ -145,6 +145,16 @@ pub fn dcr_issuer_allows_reuse(stored: Option<&str>, current: Option<&str>) -> b
     }
 }
 
+/// The scope to request: the user's configured scope when set, otherwise the
+/// protected resource's advertised `scopes_supported` (MCP authorization
+/// spec, scope selection). Empty means "send no `scope`".
+pub fn requested_scope(configured: Option<&str>, resource_scopes: &[String]) -> String {
+    match configured.map(str::trim) {
+        Some(c) if !c.is_empty() => c.to_string(),
+        _ => resource_scopes.join(" "),
+    }
+}
+
 /// Compute the set-union of previously-granted scopes and the scopes that would
 /// be requested today, for step-up authorization. Prior scopes are emitted
 /// first (stable order), then any newly-requested scopes not already present;
@@ -1161,6 +1171,26 @@ mod tests {
         // Current issuer unknown (discovery fallback) → cannot detect a
         // migration, so reuse to avoid spurious re-registration.
         assert!(dcr_issuer_allows_reuse(Some("https://a.example"), None));
+    }
+
+    // --- requested_scope() tests ---
+
+    #[test]
+    fn requested_scope_prefers_configured() {
+        let prm = vec!["mcp:read".to_string(), "mcp:write".to_string()];
+        assert_eq!(requested_scope(Some("custom"), &prm), "custom");
+    }
+
+    #[test]
+    fn requested_scope_falls_back_to_resource_scopes() {
+        let prm = vec!["mcp:read".to_string(), "mcp:write".to_string()];
+        assert_eq!(requested_scope(None, &prm), "mcp:read mcp:write");
+        assert_eq!(requested_scope(Some("  "), &prm), "mcp:read mcp:write");
+    }
+
+    #[test]
+    fn requested_scope_empty_when_nothing_known() {
+        assert_eq!(requested_scope(None, &[]), "");
     }
 
     // --- merge_scopes() tests ---

@@ -1422,7 +1422,7 @@ async fn oauth_start_inner(
         auth_server_label,
         issuer,
         iss_supported,
-        discovered_resource,
+        resource_hints,
     ) = if let Some(ref server_url) = oauth_server_url {
         // Prefer RFC 8414 discovery against the configured AS URL. If it
         // succeeds, use the discovered endpoints (explicit token_endpoint
@@ -1447,8 +1447,7 @@ async fn oauth_start_inner(
                     disc.authorization_response_iss_parameter_supported,
                     // Add Server persists `oauth_server_url`, so this branch
                     // skipped RFC 9728; ask the endpoint for its resource.
-                    discovery::discover_resource_indicator(&endpoint_url, allow_insecure_oauth)
-                        .await,
+                    discovery::discover_resource_hints(&endpoint_url, allow_insecure_oauth).await,
                 )
             }
             Err(e) if e.is_transient() => {
@@ -1490,8 +1489,7 @@ async fn oauth_start_inner(
                     None::<String>,
                     None::<String>,
                     false,
-                    discovery::discover_resource_indicator(&endpoint_url, allow_insecure_oauth)
-                        .await,
+                    discovery::discover_resource_hints(&endpoint_url, allow_insecure_oauth).await,
                 )
             }
             Err(e) => {
@@ -1527,7 +1525,10 @@ async fn oauth_start_inner(
                 Some(disc.auth_server_url),
                 Some(disc.issuer),
                 disc.authorization_response_iss_parameter_supported,
-                disc.resource,
+                discovery::ResourceHints {
+                    resource: disc.resource,
+                    scopes: disc.resource_scopes,
+                },
             ),
             Err(e) => {
                 return error_response(
@@ -1919,7 +1920,7 @@ async fn oauth_start_inner(
         .into_response();
     };
     flow_mgr
-        .attach_resource(&state_param, discovered_resource.as_deref())
+        .attach_resource(&state_param, resource_hints.resource.as_deref())
         .await;
 
     // ── Step 4: Build authorization URL ────────────────────────────────
@@ -1943,14 +1944,15 @@ async fn oauth_start_inner(
     // Google needs `access_type=offline` for a refresh token to be issued
     // (shared helper — see `crate::oauth::append_google_authorize_params`).
     append_google_authorize_params(&mut authorize_url, &authorization_endpoint);
-    crate::oauth::append_resource_param(&mut authorize_url, discovered_resource.as_deref());
+    crate::oauth::append_resource_param(&mut authorize_url, resource_hints.resource.as_deref());
 
     // Scope accumulation for step-up authorization: union the scopes we'd
     // request today (config scopes) with any previously-granted scopes from a
     // persisted TokenSet, so re-authorizing for more access never drops scopes
     // the user already granted. First login (no prior token) is unchanged.
-    let effective_scopes = scopes.unwrap_or_default();
-    let requested_scope = effective_scopes.join(" ");
+    let configured_scope = scopes.map(|s| s.join(" "));
+    let requested_scope =
+        crate::token_manager::requested_scope(configured_scope.as_deref(), &resource_hints.scopes);
     let prior_scope = if let Some(ref tm) = state.token_manager {
         tm.load(&name).await.ok().flatten().and_then(|t| t.scope)
     } else {
@@ -3315,11 +3317,20 @@ async fn oauth_setup(
     let issuer = disc.issuer.clone();
     // An explicit `oauth_server_url` discovery base is not the MCP resource,
     // so its metadata cannot name the resource; ask the endpoint instead.
-    let resource = if discovery_base == body.url.as_str() {
-        disc.resource.clone()
+    let hints = if discovery_base == body.url.as_str() {
+        discovery::ResourceHints {
+            resource: disc.resource.clone(),
+            scopes: disc.resource_scopes.clone(),
+        }
     } else {
-        discovery::discover_resource_indicator(&body.url, allow_insecure_oauth).await
+        discovery::discover_resource_hints(&body.url, allow_insecure_oauth).await
     };
+    let resource = hints.resource;
+    let scopes_str = Some(crate::token_manager::requested_scope(
+        scopes_str.as_deref(),
+        &hints.scopes,
+    ))
+    .filter(|s| !s.is_empty());
 
     setup_mgr
         .get_session_mut(&session_id, |s| {
@@ -3329,6 +3340,7 @@ async fn oauth_setup(
             s.oauth_server_url = Some(disc.auth_server_url.clone());
             s.issuer = Some(disc.issuer.clone());
             s.resource = resource.clone();
+            s.scopes = scopes_str.clone();
         })
         .await;
 

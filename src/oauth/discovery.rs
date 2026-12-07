@@ -19,7 +19,6 @@ pub struct ProtectedResourceMetadata {
     #[serde(default)]
     pub bearer_methods_supported: Vec<String>,
     /// Scopes that the resource requires/supports
-    #[allow(dead_code)]
     #[serde(default)]
     pub scopes_supported: Vec<String>,
 }
@@ -87,6 +86,18 @@ pub struct DiscoveryResult {
     /// resource. `None` when discovery started from the authorization server,
     /// so non-MCP servers never receive a `resource` they may reject.
     pub resource: Option<String>,
+    /// RFC 9728 `scopes_supported` of the protected resource. Per the MCP
+    /// authorization spec, these are the scopes to request when the user
+    /// configured none. Empty when discovery started from the AS.
+    pub resource_scopes: Vec<String>,
+}
+
+/// What the protected resource says about itself (RFC 9728).
+#[derive(Debug, Default)]
+pub struct ResourceHints {
+    /// The RFC 8707 resource indicator, when it identifies the endpoint.
+    pub resource: Option<String>,
+    pub scopes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -272,17 +283,17 @@ pub async fn fetch_protected_resource_metadata(
     }
 }
 
-/// Best-effort RFC 8707 resource indicator for an MCP endpoint whose
-/// authorization server is configured explicitly (so discovery skipped RFC
-/// 9728). Any failure means "send no `resource`".
-pub async fn discover_resource_indicator(
-    resource_url: &str,
-    allow_insecure: bool,
-) -> Option<String> {
-    let meta = fetch_protected_resource_metadata(resource_url, allow_insecure)
-        .await
-        .ok()?;
-    validated_resource(&meta.resource, resource_url)
+/// Best-effort RFC 9728 resource indicator and advertised scopes for an MCP
+/// endpoint whose authorization server is configured explicitly (so
+/// discovery skipped RFC 9728). Any failure means "no hints".
+pub async fn discover_resource_hints(resource_url: &str, allow_insecure: bool) -> ResourceHints {
+    let Ok(meta) = fetch_protected_resource_metadata(resource_url, allow_insecure).await else {
+        return ResourceHints::default();
+    };
+    ResourceHints {
+        resource: validated_resource(&meta.resource, resource_url),
+        scopes: meta.scopes_supported,
+    }
 }
 
 /// The metadata's `resource` when it identifies `endpoint_url`, else `None`.
@@ -338,6 +349,7 @@ async fn discover_from_resource_metadata(
         .clone();
     let mut disc = discover_authorization_server(&auth_server_url, allow_insecure).await?;
     disc.resource = validated_resource(&resource_meta.resource, endpoint_url);
+    disc.resource_scopes = resource_meta.scopes_supported;
     Ok(disc)
 }
 
@@ -505,6 +517,7 @@ pub async fn discover_authorization_server(
             .authorization_response_iss_parameter_supported,
         client_id_metadata_document_supported: as_meta.client_id_metadata_document_supported,
         resource: None,
+        resource_scopes: Vec::new(),
     })
 }
 
@@ -1159,6 +1172,89 @@ mod tests {
             Err(other) => panic!("expected DiscoveryError::UrlGuard, got {:?}", other),
             Ok(_) => panic!("expected DiscoveryError::UrlGuard, got Ok(_)"),
         }
+    }
+
+    /// Monarch-shaped server: path-based PRM advertises `mcp:read mcp:write`
+    /// and rejects requests without a `User-Agent` (Cloudflare 403).
+    async fn spawn_monarch_like_fixture() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::{response::IntoResponse, routing::get, Json, Router};
+        use serde_json::json;
+
+        fn has_ua(h: &HeaderMap) -> bool {
+            h.get("user-agent").is_some_and(|v| !v.is_empty())
+        }
+        async fn prm(State(base): State<String>, h: HeaderMap) -> axum::response::Response {
+            if !has_ua(&h) {
+                return (StatusCode::FORBIDDEN, "{\"You\":\"Shall Not Pass\"}").into_response();
+            }
+            Json(json!({
+                "resource": format!("{base}/mcp"),
+                "authorization_servers": [base],
+                "scopes_supported": ["mcp:read", "mcp:write"],
+            }))
+            .into_response()
+        }
+        async fn asm(State(base): State<String>, h: HeaderMap) -> axum::response::Response {
+            if !has_ua(&h) {
+                return (StatusCode::FORBIDDEN, "{\"You\":\"Shall Not Pass\"}").into_response();
+            }
+            Json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/oauth/authorize/"),
+                "token_endpoint": format!("{base}/oauth/token/"),
+                "scopes_supported": ["mcp:read", "mcp:write", "admin"],
+                "code_challenge_methods_supported": ["S256"],
+            }))
+            .into_response()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let router = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get(prm))
+            .route("/.well-known/oauth-authorization-server", get(asm))
+            .with_state(base.clone());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn discover_oauth_server_surfaces_resource_scopes() {
+        let (base, server) = spawn_monarch_like_fixture().await;
+        let disc = discover_oauth_server(&format!("{base}/mcp"), true)
+            .await
+            .expect("discovery must pass with a User-Agent");
+        assert_eq!(disc.resource_scopes, vec!["mcp:read", "mcp:write"]);
+        assert_eq!(
+            disc.resource.as_deref(),
+            Some(format!("{base}/mcp").as_str())
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_resource_hints_returns_resource_and_scopes() {
+        let (base, server) = spawn_monarch_like_fixture().await;
+        let hints = discover_resource_hints(&format!("{base}/mcp"), true).await;
+        assert_eq!(
+            hints.resource.as_deref(),
+            Some(format!("{base}/mcp").as_str())
+        );
+        assert_eq!(hints.scopes, vec!["mcp:read", "mcp:write"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_authorization_server_alone_has_no_resource_scopes() {
+        let (base, server) = spawn_monarch_like_fixture().await;
+        let disc = discover_authorization_server(&base, true).await.unwrap();
+        assert!(disc.resource_scopes.is_empty());
+        server.abort();
     }
 
     // --- DiscoveryError::is_transient classification -------------------------
