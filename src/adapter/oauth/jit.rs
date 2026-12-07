@@ -40,6 +40,8 @@ pub struct BearerChallenge {
     pub realm: Option<String>,
     /// RFC 9728 `resource_metadata` URL pointing at the protected-resource doc.
     pub resource_metadata: Option<String>,
+    /// RFC 6750 §3 `scope`: the scopes the server needs for this request.
+    pub scope: Option<String>,
 }
 
 /// Parse a `WWW-Authenticate` header value, returning `Some` only for a
@@ -61,6 +63,7 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     }
     let mut realm = None;
     let mut resource_metadata = None;
+    let mut scope = None;
     for part in rest.split(',') {
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
@@ -68,6 +71,7 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
             match key.as_str() {
                 "realm" => realm = Some(val),
                 "resource_metadata" => resource_metadata = Some(val),
+                "scope" => scope = Some(val),
                 _ => {}
             }
         }
@@ -75,6 +79,7 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     Some(BearerChallenge {
         realm,
         resource_metadata,
+        scope,
     })
 }
 
@@ -320,7 +325,12 @@ impl JitInterceptor {
         } else {
             None
         };
-        let requested_scope = disc.scopes_supported.join(" ");
+        // MCP scope selection: the challenge's `scope`, else the resource's
+        // advertised `scopes_supported`.
+        let requested_scope = crate::token_manager::requested_scope(
+            challenge.scope.as_deref(),
+            &disc.resource_scopes,
+        );
         let merged_scope = merge_scopes(prior_scope.as_deref(), &requested_scope);
         if !merged_scope.is_empty() {
             authorize_url.push_str(&format!("&scope={}", urlencoding(&merged_scope)));
@@ -505,6 +515,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_bearer_scope() {
+        let c = parse_bearer_challenge(
+            r#"Bearer error="insufficient_scope", scope="files:read files:write", resource_metadata="https://x/m""#,
+        )
+        .unwrap();
+        assert_eq!(c.scope.as_deref(), Some("files:read files:write"));
+        assert_eq!(c.resource_metadata.as_deref(), Some("https://x/m"));
+        assert!(parse_bearer_challenge("Bearer").unwrap().scope.is_none());
+    }
+
+    #[test]
     fn parse_bearer_scheme_only() {
         let c = parse_bearer_challenge("Bearer").unwrap();
         assert!(c.realm.is_none());
@@ -599,6 +620,7 @@ mod tests {
                 "resource": base,
                 "authorization_servers": [base],
                 "bearer_methods_supported": ["header"],
+                "scopes_supported": ["prm:read", "prm:write"],
             }))
         }
         async fn auth_server(State(base): State<String>) -> Json<Value> {
@@ -742,6 +764,7 @@ mod tests {
                 "resource": cfg.base,
                 "authorization_servers": [cfg.base],
                 "bearer_methods_supported": ["header"],
+                "scopes_supported": ["prm:read", "prm:write"],
             }))
         }
         async fn auth_server(State(cfg): State<Cfg>) -> Json<Value> {
@@ -819,6 +842,44 @@ mod tests {
         assert_eq!(interceptor.state().await, OAuthState::NeedsLogin);
 
         server.abort();
+    }
+
+    async fn intercept_scope(www_authenticate_extra: &str) -> Option<String> {
+        let (base, server) = spawn_oauth_fixture().await;
+        let interceptor = JitInterceptor::new(9400, Arc::new(OAuthFlowManager::new()), None, true);
+        let www_authenticate = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"{}",
+            base, www_authenticate_extra
+        );
+        let authorize_url = interceptor
+            .intercept(&format!("{}/mcp", base), &www_authenticate, "ep")
+            .await
+            .expect("intercept should self-initiate the OAuth flow");
+        server.abort();
+        Url::parse(&authorize_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+    }
+
+    /// MCP scope selection, step 1: the challenge's `scope` wins.
+    #[tokio::test]
+    async fn intercept_requests_challenge_scope_first() {
+        assert_eq!(
+            intercept_scope(", scope=\"files:read\"").await.as_deref(),
+            Some("files:read")
+        );
+    }
+
+    /// MCP scope selection, step 2: the resource's `scopes_supported`, never
+    /// the authorization server's broader list.
+    #[tokio::test]
+    async fn intercept_falls_back_to_resource_scopes_not_as_scopes() {
+        assert_eq!(
+            intercept_scope("").await.as_deref(),
+            Some("prm:read prm:write")
+        );
     }
 
     /// Finding 3 (authorize-URL query separator): when the discovered
