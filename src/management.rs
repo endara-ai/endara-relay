@@ -11602,6 +11602,73 @@ command = "echo"
         assert!(body.get("scopes_supported").is_none());
     }
 
+    /// Re-authorize of an existing endpoint (`oauth_server_url` set, as Add
+    /// Server persists it): with no configured scopes the authorize URL
+    /// requests the resource's advertised scopes; configured scopes win.
+    async fn oauth_start_scope_for(configured: Option<Vec<String>>) -> Option<String> {
+        async fn prm(headers: axum::http::HeaderMap) -> Json<Value> {
+            let host = headers.get("host").unwrap().to_str().unwrap();
+            Json(serde_json::json!({
+                "resource": format!("http://{host}/mcp"),
+                "authorization_servers": [format!("http://{host}")],
+                "scopes_supported": ["mcp:read", "mcp:write"],
+            }))
+        }
+        async fn well_known(headers: axum::http::HeaderMap) -> Json<Value> {
+            Json(serde_json::json!({
+                "issuer": mock_issuer(&headers),
+                "authorization_endpoint": "http://example.test/auth",
+                "token_endpoint": "http://example.test/token",
+                "code_challenge_methods_supported": ["S256"],
+                "scopes_supported": ["mcp:read", "mcp:write", "admin"],
+            }))
+        }
+        let router = Router::new()
+            .route("/.well-known/oauth-protected-resource/mcp", get(prm))
+            .route("/.well-known/oauth-authorization-server", get(well_known));
+        let (base_url, _server) = spawn_mock_as(router).await;
+
+        let (state, _flow_mgr) = test_state_oauth_start("ep1", &base_url, None);
+        {
+            let mut cfg = state.config.write().await;
+            cfg.endpoints[0].url = Some(format!("{base_url}/mcp"));
+            cfg.endpoints[0].scopes = configured;
+        }
+        let resp = management_routes(state)
+            .oneshot(
+                Request::post("/api/endpoints/ep1/oauth/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        url::Url::parse(body["authorize_url"].as_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+    }
+
+    #[tokio::test]
+    async fn oauth_start_without_scopes_requests_resource_scopes() {
+        assert_eq!(
+            oauth_start_scope_for(None).await.as_deref(),
+            Some("mcp:read mcp:write")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_start_configured_scopes_take_precedence() {
+        assert_eq!(
+            oauth_start_scope_for(Some(vec!["custom".into()]))
+                .await
+                .as_deref(),
+            Some("custom")
+        );
+    }
+
     #[tokio::test]
     async fn oauth_start_with_oauth_server_url_uses_discovery_when_available() {
         // Mock AS: serve real-looking endpoints at /.well-known/oauth-authorization-server.
