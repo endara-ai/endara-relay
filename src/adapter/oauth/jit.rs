@@ -46,8 +46,8 @@ pub struct BearerChallenge {
 
 /// Parse a `WWW-Authenticate` header value, returning `Some` only for a
 /// `Bearer` challenge (the only scheme the relay self-initiates on). Quoted
-/// `auth-param` values are unquoted; commas inside quoted values are not
-/// expected here (the relevant params are realms and URLs).
+/// `auth-param` values are unquoted and may contain commas; for a repeated
+/// param the first value wins.
 pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let trimmed = header.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bearer") {
@@ -64,16 +64,17 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let mut realm = None;
     let mut resource_metadata = None;
     let mut scope = None;
-    for part in rest.split(',') {
+    for part in split_unquoted_commas(rest) {
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().trim_matches('"').to_string();
-            match key.as_str() {
-                "realm" => realm = Some(val),
-                "resource_metadata" => resource_metadata = Some(val),
-                "scope" => scope = Some(val),
-                _ => {}
-            }
+            let slot = match key.as_str() {
+                "realm" => &mut realm,
+                "resource_metadata" => &mut resource_metadata,
+                "scope" => &mut scope,
+                _ => continue,
+            };
+            slot.get_or_insert(val);
         }
     }
     Some(BearerChallenge {
@@ -81,6 +82,28 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
         resource_metadata,
         scope,
     })
+}
+
+/// Split `auth-param`s on commas that are outside double quotes.
+fn split_unquoted_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// The 401-only interception policy: a tool-call outcome is intercepted ONLY
@@ -523,6 +546,22 @@ mod tests {
         assert_eq!(c.scope.as_deref(), Some("files:read files:write"));
         assert_eq!(c.resource_metadata.as_deref(), Some("https://x/m"));
         assert!(parse_bearer_challenge("Bearer").unwrap().scope.is_none());
+    }
+
+    #[test]
+    fn parse_bearer_quoted_commas_stay_in_value() {
+        let c = parse_bearer_challenge(
+            r#"Bearer scope="read,write", error_description="see https://x/doc?a=1, resource_metadata=https://evil/m""#,
+        )
+        .unwrap();
+        assert_eq!(c.scope.as_deref(), Some("read,write"));
+        assert!(c.resource_metadata.is_none());
+    }
+
+    #[test]
+    fn parse_bearer_duplicate_params_first_wins() {
+        let c = parse_bearer_challenge(r#"Bearer scope="a", scope="b""#).unwrap();
+        assert_eq!(c.scope.as_deref(), Some("a"));
     }
 
     #[test]
