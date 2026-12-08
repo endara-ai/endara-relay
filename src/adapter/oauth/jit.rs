@@ -40,12 +40,14 @@ pub struct BearerChallenge {
     pub realm: Option<String>,
     /// RFC 9728 `resource_metadata` URL pointing at the protected-resource doc.
     pub resource_metadata: Option<String>,
+    /// RFC 6750 §3 `scope`: the scopes the server needs for this request.
+    pub scope: Option<String>,
 }
 
 /// Parse a `WWW-Authenticate` header value, returning `Some` only for a
 /// `Bearer` challenge (the only scheme the relay self-initiates on). Quoted
-/// `auth-param` values are unquoted; commas inside quoted values are not
-/// expected here (the relevant params are realms and URLs).
+/// `auth-param` values are unquoted and may contain commas; for a repeated
+/// param the first value wins. Only the first challenge in the value is read.
 pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let trimmed = header.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bearer") {
@@ -61,21 +63,54 @@ pub fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     }
     let mut realm = None;
     let mut resource_metadata = None;
-    for part in rest.split(',') {
+    let mut scope = None;
+    for part in split_unquoted_commas(rest) {
+        let part = part.trim();
+        // A token followed by whitespace (`Bearer realm=...`) or a bare token
+        // (`Basic`) starts the next challenge; its params are not ours.
+        let key = part.split_once('=').map_or(part, |(k, _)| k).trim();
+        if key.contains(char::is_whitespace) || (!part.contains('=') && !part.is_empty()) {
+            break;
+        }
         if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().trim_matches('"').to_string();
-            match key.as_str() {
-                "realm" => realm = Some(val),
-                "resource_metadata" => resource_metadata = Some(val),
-                _ => {}
-            }
+            let slot = match key.as_str() {
+                "realm" => &mut realm,
+                "resource_metadata" => &mut resource_metadata,
+                "scope" => &mut scope,
+                _ => continue,
+            };
+            slot.get_or_insert(val);
         }
     }
     Some(BearerChallenge {
         realm,
         resource_metadata,
+        scope,
     })
+}
+
+/// Split `auth-param`s on commas that are outside double quotes.
+fn split_unquoted_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// The 401-only interception policy: a tool-call outcome is intercepted ONLY
@@ -320,7 +355,12 @@ impl JitInterceptor {
         } else {
             None
         };
-        let requested_scope = disc.scopes_supported.join(" ");
+        // MCP scope selection: the challenge's `scope`, else the resource's
+        // advertised `scopes_supported`.
+        let requested_scope = crate::token_manager::requested_scope(
+            challenge.scope.as_deref(),
+            &disc.resource_scopes,
+        );
         let merged_scope = merge_scopes(prior_scope.as_deref(), &requested_scope);
         if !merged_scope.is_empty() {
             authorize_url.push_str(&format!("&scope={}", urlencoding(&merged_scope)));
@@ -505,6 +545,51 @@ mod tests {
     }
 
     #[test]
+    fn parse_bearer_scope() {
+        let c = parse_bearer_challenge(
+            r#"Bearer error="insufficient_scope", scope="files:read files:write", resource_metadata="https://x/m""#,
+        )
+        .unwrap();
+        assert_eq!(c.scope.as_deref(), Some("files:read files:write"));
+        assert_eq!(c.resource_metadata.as_deref(), Some("https://x/m"));
+        assert!(parse_bearer_challenge("Bearer").unwrap().scope.is_none());
+    }
+
+    #[test]
+    fn parse_bearer_quoted_commas_stay_in_value() {
+        let c = parse_bearer_challenge(
+            r#"Bearer scope="read,write", error_description="see https://x/doc?a=1, resource_metadata=https://evil/m""#,
+        )
+        .unwrap();
+        assert_eq!(c.scope.as_deref(), Some("read,write"));
+        assert!(c.resource_metadata.is_none());
+    }
+
+    #[test]
+    fn parse_bearer_duplicate_params_first_wins() {
+        let c = parse_bearer_challenge(r#"Bearer scope="a", scope="b""#).unwrap();
+        assert_eq!(c.scope.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn parse_bearer_stops_at_next_challenge() {
+        let c = parse_bearer_challenge(
+            r#"Bearer resource_metadata="https://example.test/a", Bearer realm="b", scope="b:admin""#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.resource_metadata.as_deref(),
+            Some("https://example.test/a")
+        );
+        assert!(c.realm.is_none());
+        assert!(c.scope.is_none());
+
+        let c =
+            parse_bearer_challenge(r#"Bearer scope="a", DPoP algs="ES256", scope="b""#).unwrap();
+        assert_eq!(c.scope.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn parse_bearer_scheme_only() {
         let c = parse_bearer_challenge("Bearer").unwrap();
         assert!(c.realm.is_none());
@@ -599,6 +684,7 @@ mod tests {
                 "resource": base,
                 "authorization_servers": [base],
                 "bearer_methods_supported": ["header"],
+                "scopes_supported": ["prm:read", "prm:write"],
             }))
         }
         async fn auth_server(State(base): State<String>) -> Json<Value> {
@@ -742,6 +828,7 @@ mod tests {
                 "resource": cfg.base,
                 "authorization_servers": [cfg.base],
                 "bearer_methods_supported": ["header"],
+                "scopes_supported": ["prm:read", "prm:write"],
             }))
         }
         async fn auth_server(State(cfg): State<Cfg>) -> Json<Value> {
@@ -819,6 +906,44 @@ mod tests {
         assert_eq!(interceptor.state().await, OAuthState::NeedsLogin);
 
         server.abort();
+    }
+
+    async fn intercept_scope(www_authenticate_extra: &str) -> Option<String> {
+        let (base, server) = spawn_oauth_fixture().await;
+        let interceptor = JitInterceptor::new(9400, Arc::new(OAuthFlowManager::new()), None, true);
+        let www_authenticate = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"{}",
+            base, www_authenticate_extra
+        );
+        let authorize_url = interceptor
+            .intercept(&format!("{}/mcp", base), &www_authenticate, "ep")
+            .await
+            .expect("intercept should self-initiate the OAuth flow");
+        server.abort();
+        Url::parse(&authorize_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+    }
+
+    /// MCP scope selection, step 1: the challenge's `scope` wins.
+    #[tokio::test]
+    async fn intercept_requests_challenge_scope_first() {
+        assert_eq!(
+            intercept_scope(", scope=\"files:read\"").await.as_deref(),
+            Some("files:read")
+        );
+    }
+
+    /// MCP scope selection, step 2: the resource's `scopes_supported`, never
+    /// the authorization server's broader list.
+    #[tokio::test]
+    async fn intercept_falls_back_to_resource_scopes_not_as_scopes() {
+        assert_eq!(
+            intercept_scope("").await.as_deref(),
+            Some("prm:read prm:write")
+        );
     }
 
     /// Finding 3 (authorize-URL query separator): when the discovered

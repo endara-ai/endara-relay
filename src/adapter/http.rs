@@ -25,6 +25,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, error, info, trace, warn, Instrument};
 
+tokio::task_local! {
+    /// The `WWW-Authenticate` value of the current tool call's latest 401.
+    static CALL_CHALLENGE: std::cell::RefCell<Option<String>>;
+}
+
 /// Configuration for the HTTP MCP adapter.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
@@ -137,11 +142,6 @@ pub struct HttpAdapter {
     /// on a tool call is swallowed and self-initiates the OAuth flow instead of
     /// being forwarded downstream.
     jit_interceptor: Option<Arc<JitInterceptor>>,
-    /// Most recent `WWW-Authenticate` header observed on a `401` response,
-    /// captured before the response body is consumed so [`Self::call_tool`] can
-    /// hand it to the JIT interceptor. Per-host challenges are effectively
-    /// constant, so a concurrent overwrite is harmless.
-    last_www_authenticate: Arc<RwLock<Option<String>>>,
     /// Negotiated protocol dialect of the upstream server. Defaults to the
     /// legacy `2025-03-26` version this adapter advertises in `initialize`;
     /// real negotiation populates it via [`Self::set_upstream_dialect`] (T7).
@@ -453,7 +453,6 @@ impl HttpAdapter {
             tool_annotations_cache: Arc::new(RwLock::new(HashMap::new())),
             session_id: Arc::new(RwLock::new(None)),
             jit_interceptor: None,
-            last_www_authenticate: Arc::new(RwLock::new(None)),
             upstream_dialect: Arc::new(RwLock::new(ProtocolVersion::V2025_03_26)),
             list_ttl_ms: Arc::new(RwLock::new(None)),
             transport_failures: Arc::new(AtomicU64::new(0)),
@@ -498,7 +497,6 @@ impl HttpAdapter {
             tool_annotations_cache: self.tool_annotations_cache.clone(),
             session_id: self.session_id.clone(),
             jit_interceptor: self.jit_interceptor.clone(),
-            last_www_authenticate: self.last_www_authenticate.clone(),
             upstream_dialect: self.upstream_dialect.clone(),
             list_ttl_ms: self.list_ttl_ms.clone(),
             transport_failures: self.transport_failures.clone(),
@@ -662,6 +660,7 @@ impl HttpAdapter {
     async fn maybe_intercept_401(
         &self,
         result: Result<Value, AdapterError>,
+        challenge: Option<String>,
     ) -> Result<Value, AdapterError> {
         let Some(ref interceptor) = self.jit_interceptor else {
             return result;
@@ -669,7 +668,7 @@ impl HttpAdapter {
         if !jit::should_intercept_outcome(&result) {
             return result;
         }
-        let Some(challenge) = self.last_www_authenticate.read().await.clone() else {
+        let Some(challenge) = challenge else {
             return result;
         };
         if jit::parse_bearer_challenge(&challenge).is_none() {
@@ -1348,20 +1347,15 @@ impl HttpAdapter {
 
         let status = resp.status();
         if !status.is_success() {
-            // Capture the `WWW-Authenticate` challenge BEFORE consuming the
-            // body so the JIT 401 interceptor (if attached) can self-initiate
-            // OAuth. Only meaningful on a 401; cleared otherwise so a stale
-            // challenge can't leak into a later unrelated error.
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                let challenge = resp
-                    .headers()
-                    .get(reqwest::header::WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                *self.last_www_authenticate.write().await = challenge;
-            } else {
-                *self.last_www_authenticate.write().await = None;
-            }
+            // Hand a 401's `WWW-Authenticate` challenge to the enclosing tool
+            // call (if any) for the JIT interceptor; cleared otherwise so a
+            // stale challenge can't leak into a later unrelated error.
+            let challenge = (status == reqwest::StatusCode::UNAUTHORIZED)
+                .then(|| resp.headers().get(reqwest::header::WWW_AUTHENTICATE))
+                .flatten()
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let _ = CALL_CHALLENGE.try_with(|c| *c.borrow_mut() = challenge);
             let body = resp.text().await.unwrap_or_default();
             return Err(AdapterError::HttpError {
                 status: status.as_u16(),
@@ -2807,11 +2801,18 @@ impl McpAdapter for HttpAdapter {
             });
             crate::adapter::merge_request_params(&mut params, request_params);
             let start = Instant::now();
-            let result = self.send_request("tools/call", Some(params)).await;
+            // Capture this call's own 401 challenge in a task-local slot so a
+            // concurrent call's 401 can never swap in a different scope.
+            let (result, challenge) = CALL_CHALLENGE
+                .scope(std::cell::RefCell::new(None), async {
+                    let result = self.send_request("tools/call", Some(params)).await;
+                    (result, CALL_CHALLENGE.with(|c| c.borrow_mut().take()))
+                })
+                .await;
             // JIT 401 interception: swallow a hard 401 + Bearer challenge and
             // self-initiate OAuth instead of forwarding it downstream. No-op
-            // unless a JIT interceptor is attached (none are today).
-            let result = self.maybe_intercept_401(result).await;
+            // unless a JIT interceptor is attached.
+            let result = self.maybe_intercept_401(result, challenge).await;
             let duration_ms = start.elapsed().as_millis();
             // A transport-level `Ok` can still carry a tool-level error
             // envelope (`{ content: [...], isError: true }`). Surface it as a
@@ -3753,6 +3754,106 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         (base, handle)
+    }
+
+    /// Fixture whose `POST /mcp` answers every tool call with a 401 whose
+    /// challenge carries `scope="<tool>:scope"`. The `slow` tool's 401 body is
+    /// delayed, so a concurrent `fast` 401 lands while it is still read.
+    async fn spawn_per_tool_scope_fixture() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{header::WWW_AUTHENTICATE, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        async fn mcp(State(base): State<String>, Json(req): Json<Value>) -> Response {
+            let tool = req["params"]["name"].as_str().unwrap_or("").to_string();
+            let val = format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"{}:scope\"",
+                base, tool
+            );
+            let body = if tool == "slow" {
+                Body::from_stream(futures_util::stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Ok::<_, std::io::Error>("unauthorized")
+                }))
+            } else {
+                Body::from("unauthorized")
+            };
+            (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, val)], body).into_response()
+        }
+        async fn protected_resource(State(base): State<String>) -> Json<Value> {
+            Json(json!({ "resource": base, "authorization_servers": [base] }))
+        }
+        async fn auth_server(State(base): State<String>) -> Json<Value> {
+            Json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{}/authorize", base),
+                "token_endpoint": format!("{}/token", base),
+                "registration_endpoint": format!("{}/register", base),
+                "code_challenge_methods_supported": ["S256"],
+            }))
+        }
+        async fn register() -> Json<Value> {
+            Json(json!({ "client_id": "jit-cid", "client_secret": "jit-secret" }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let router = Router::new()
+            .route("/mcp", post(mcp))
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(protected_resource),
+            )
+            .route("/.well-known/oauth-authorization-server", get(auth_server))
+            .route("/register", post(register))
+            .with_state(base.clone());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        (base, handle)
+    }
+
+    /// Each tool call's JIT sign-in uses the scope from ITS OWN 401 challenge,
+    /// even when another call's 401 arrives while the first body is read.
+    #[tokio::test]
+    async fn concurrent_401s_each_request_their_own_challenge_scope() {
+        use crate::adapter::oauth::jit::JitInterceptor;
+        use crate::oauth::OAuthFlowManager;
+
+        let (base, server) = spawn_per_tool_scope_fixture().await;
+        let interceptor = Arc::new(JitInterceptor::new(
+            9400,
+            Arc::new(OAuthFlowManager::new()),
+            None,
+            true,
+        ));
+        let mut adapter = HttpAdapter::new(HttpConfig::new(format!("{}/mcp", base)));
+        adapter.set_jit_interceptor(interceptor);
+
+        let (slow, _fast) = tokio::join!(adapter.call_tool("slow", json!({})), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            adapter.call_tool("fast", json!({})).await
+        });
+        let text = slow.expect("surfaced result")["content"][0]["text"]
+            .as_str()
+            .expect("surfaced text")
+            .to_string();
+        let url = text
+            .split_whitespace()
+            .find(|w| w.starts_with("http"))
+            .expect("authorize URL in text");
+        let scope = url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(scope.as_deref(), Some("slow:scope"));
+
+        server.abort();
     }
 
     /// Fixture whose `POST /mcp` returns `200 {ok:true}` ONLY when the request
