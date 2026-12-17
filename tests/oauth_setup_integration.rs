@@ -210,12 +210,16 @@ async fn oauth_setup_credentials_without_scopes_requests_resource_scopes() {
         .json()
         .await
         .unwrap();
-    let session_id = body["session_id"].as_str().expect("session_id").to_string();
+    let setup_id: uuid::Uuid = body["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("valid setup UUID");
 
     let resp = client
         .post(format!(
             "http://{}/api/oauth/setup/{}/credentials",
-            addr, session_id
+            addr, setup_id
         ))
         .json(&json!({ "client_id": "manual-cid" }))
         .send()
@@ -333,12 +337,16 @@ async fn oauth_setup_credentials_appends_offline_access_when_as_advertises_it() 
         .json()
         .await
         .unwrap();
-    let session_id = body["session_id"].as_str().expect("session_id").to_string();
+    let setup_id: uuid::Uuid = body["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("valid setup UUID");
 
     let resp = client
         .post(format!(
             "http://{}/api/oauth/setup/{}/credentials",
-            addr, session_id
+            addr, setup_id
         ))
         .json(&json!({ "client_id": "manual-cid" }))
         .send()
