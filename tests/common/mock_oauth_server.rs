@@ -74,6 +74,11 @@ struct MockStateInner {
     auth_code: String,
     /// Counter for generating unique tokens.
     token_counter: RwLock<u64>,
+    /// Protected resource `scopes_supported` returned by RFC 9728 metadata.
+    prm_scopes: RwLock<Vec<String>>,
+    /// Authorization server `scopes_supported` returned by RFC 8414 metadata
+    /// (omitted from JSON when empty).
+    as_scopes: RwLock<Vec<String>>,
 }
 
 /// A mock OAuth 2.0 authorization server for integration tests.
@@ -103,6 +108,8 @@ impl MockOAuthServer {
                 token_call_count: RwLock::new(0),
                 auth_code: "mock-auth-code-12345".to_string(),
                 token_counter: RwLock::new(1),
+                prm_scopes: RwLock::new(vec!["mcp:read".to_string(), "mcp:write".to_string()]),
+                as_scopes: RwLock::new(Vec::new()),
             }),
         };
 
@@ -188,6 +195,16 @@ impl MockOAuthServer {
         *self.state.inner.token_ttl_secs.write().await = secs;
     }
 
+    /// Override `scopes_supported` returned by `/.well-known/oauth-protected-resource`.
+    pub async fn set_prm_scopes(&self, scopes: Vec<String>) {
+        *self.state.inner.prm_scopes.write().await = scopes;
+    }
+
+    /// Override `scopes_supported` returned by `/.well-known/oauth-authorization-server`.
+    pub async fn set_as_scopes(&self, scopes: Vec<String>) {
+        *self.state.inner.as_scopes.write().await = scopes;
+    }
+
     /// Reset all recorded requests and counters.
     pub async fn reset(&self) {
         self.state.inner.recorded_requests.write().await.clear();
@@ -220,11 +237,15 @@ fn build_router(state: MockState) -> Router {
 /// GET /.well-known/oauth-protected-resource
 async fn handle_protected_resource(State(state): State<MockState>) -> Json<Value> {
     record_simple(&state, "GET", "/.well-known/oauth-protected-resource", None).await;
-    Json(json!({
+    let prm_scopes = state.inner.prm_scopes.read().await.clone();
+    let mut doc = json!({
         "resource": state.inner.base_url(),
         "authorization_servers": [state.inner.base_url()],
-        "scopes_supported": ["mcp:read", "mcp:write"]
-    }))
+    });
+    if !prm_scopes.is_empty() {
+        doc["scopes_supported"] = json!(prm_scopes);
+    }
+    Json(doc)
 }
 
 /// GET /.well-known/oauth-authorization-server
@@ -237,7 +258,8 @@ async fn handle_discovery(State(state): State<MockState>) -> Json<Value> {
     )
     .await;
     let base = state.inner.base_url();
-    Json(json!({
+    let as_scopes = state.inner.as_scopes.read().await.clone();
+    let mut doc = json!({
         "issuer": base,
         "authorization_endpoint": format!("{}/authorize", base),
         "token_endpoint": format!("{}/token", base),
@@ -247,7 +269,11 @@ async fn handle_discovery(State(state): State<MockState>) -> Json<Value> {
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_post", "none"]
-    }))
+    });
+    if !as_scopes.is_empty() {
+        doc["scopes_supported"] = json!(as_scopes);
+    }
+    Json(doc)
 }
 
 /// POST /register — Dynamic Client Registration

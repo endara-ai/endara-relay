@@ -356,11 +356,14 @@ impl JitInterceptor {
             None
         };
         // MCP scope selection: the challenge's `scope`, else the resource's
-        // advertised `scopes_supported`.
-        let requested_scope = crate::token_manager::requested_scope(
-            challenge.scope.as_deref(),
-            &disc.resource_scopes,
-        );
+        // advertised `scopes_supported`. Both are auto-discovered (not user-
+        // configured), so also include `offline_access` when advertised by the AS.
+        let base_scope = match challenge.scope.as_deref().map(str::trim) {
+            Some(c) if !c.is_empty() => c.to_string(),
+            _ => disc.resource_scopes.join(" "),
+        };
+        let requested_scope =
+            crate::token_manager::with_offline_access(&base_scope, &disc.scopes_supported);
         let merged_scope = merge_scopes(prior_scope.as_deref(), &requested_scope);
         if !merged_scope.is_empty() {
             authorize_url.push_str(&format!("&scope={}", urlencoding(&merged_scope)));
@@ -943,6 +946,116 @@ mod tests {
         assert_eq!(
             intercept_scope("").await.as_deref(),
             Some("prm:read prm:write")
+        );
+    }
+
+    async fn intercept_scope_with_metadata(
+        www_authenticate_extra: &str,
+        prm_scopes: Vec<&'static str>,
+        as_scopes: Vec<&'static str>,
+    ) -> Option<String> {
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let base_prm = base.clone();
+        let base_as = base.clone();
+        let router = Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource",
+                get(move || {
+                    let base = base_prm.clone();
+                    let prm_scopes = prm_scopes.clone();
+                    async move {
+                        let mut doc = json!({
+                            "resource": base,
+                            "authorization_servers": [base],
+                            "bearer_methods_supported": ["header"],
+                        });
+                        if !prm_scopes.is_empty() {
+                            doc["scopes_supported"] = json!(prm_scopes);
+                        }
+                        Json(doc)
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move || {
+                    let base = base_as.clone();
+                    let as_scopes = as_scopes.clone();
+                    async move {
+                        Json(json!({
+                            "issuer": base,
+                            "authorization_endpoint": format!("{}/authorize", base),
+                            "token_endpoint": format!("{}/token", base),
+                            "registration_endpoint": format!("{}/register", base),
+                            "code_challenge_methods_supported": ["S256"],
+                            "scopes_supported": as_scopes,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/register",
+                post(|| async {
+                    Json(json!({
+                        "client_id": "jit-client-123",
+                        "client_secret_expires_at": 0,
+                    }))
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.ok();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let interceptor = JitInterceptor::new(9400, Arc::new(OAuthFlowManager::new()), None, true);
+        let www_authenticate = format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"{}",
+            base, www_authenticate_extra
+        );
+        let authorize_url = interceptor
+            .intercept(&format!("{}/mcp", base), &www_authenticate, "ep")
+            .await
+            .expect("intercept should self-initiate the OAuth flow");
+        server.abort();
+        Url::parse(&authorize_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+    }
+
+    /// JIT challenge and PRM scopes are both auto-discovered: append
+    /// `offline_access` when the AS advertises it, but never into an empty scope.
+    #[tokio::test]
+    async fn intercept_appends_offline_access_when_as_advertises_it() {
+        assert_eq!(
+            intercept_scope_with_metadata(
+                "",
+                vec!["openid"],
+                vec!["openid", "email", "offline_access"],
+            )
+            .await
+            .as_deref(),
+            Some("openid offline_access")
+        );
+        assert_eq!(
+            intercept_scope_with_metadata(
+                ", scope=\"files:read\"",
+                vec!["openid"],
+                vec!["openid", "offline_access"],
+            )
+            .await
+            .as_deref(),
+            Some("files:read offline_access")
+        );
+        assert_eq!(
+            intercept_scope_with_metadata("", vec![], vec!["openid", "offline_access"]).await,
+            None
         );
     }
 

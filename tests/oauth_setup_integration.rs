@@ -210,12 +210,16 @@ async fn oauth_setup_credentials_without_scopes_requests_resource_scopes() {
         .json()
         .await
         .unwrap();
-    let session_id = body["session_id"].as_str().expect("session_id").to_string();
+    let setup_id: uuid::Uuid = body["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("valid setup UUID");
 
     let resp = client
         .post(format!(
             "http://{}/api/oauth/setup/{}/credentials",
-            addr, session_id
+            addr, setup_id
         ))
         .json(&json!({ "client_id": "manual-cid" }))
         .send()
@@ -227,5 +231,132 @@ async fn oauth_setup_credentials_without_scopes_requests_resource_scopes() {
     assert_eq!(
         authorize_scope(authorize_url).as_deref(),
         Some("mcp:read mcp:write")
+    );
+}
+
+/// Auto-discovered scopes append `offline_access` when the AS advertises it
+/// (e.g. Vercel / Granola split metadata: PRM lists `openid`, AS lists `offline_access`).
+#[tokio::test]
+async fn oauth_setup_appends_offline_access_when_as_advertises_it() {
+    let mock = MockOAuthServer::start().await;
+    mock.set_prm_scopes(vec!["openid".into()]).await;
+    mock.set_as_scopes(vec![
+        "openid".into(),
+        "email".into(),
+        "offline_access".into(),
+    ])
+    .await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({ "name": "vercel-style", "url": mock.base_url() }))
+        .send()
+        .await
+        .expect("setup request failed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(
+        authorize_scope(authorize_url).as_deref(),
+        Some("openid offline_access")
+    );
+}
+
+/// Explicitly configured scopes are sent verbatim even when the AS advertises `offline_access`.
+#[tokio::test]
+async fn oauth_setup_configured_scopes_do_not_append_offline_access() {
+    let mock = MockOAuthServer::start().await;
+    mock.set_prm_scopes(vec!["openid".into()]).await;
+    mock.set_as_scopes(vec!["openid".into(), "offline_access".into()])
+        .await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({
+            "name": "explicit-scopes",
+            "url": mock.base_url(),
+            "scopes": ["openid"],
+        }))
+        .send()
+        .await
+        .expect("setup request failed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(authorize_scope(authorize_url).as_deref(), Some("openid"));
+}
+
+/// Empty PRM scopes must keep `scope` omitted even when the AS advertises `offline_access`.
+#[tokio::test]
+async fn oauth_setup_empty_prm_scopes_omits_scope_even_with_as_offline_access() {
+    let mock = MockOAuthServer::start().await;
+    mock.set_prm_scopes(Vec::new()).await;
+    mock.set_as_scopes(vec!["openid".into(), "offline_access".into()])
+        .await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({ "name": "empty-prm", "url": mock.base_url() }))
+        .send()
+        .await
+        .expect("setup request failed");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(authorize_scope(authorize_url), None);
+}
+
+/// Manual-credentials follow-up preserves AS `scopes_supported` on the session
+/// and appends `offline_access` for auto-discovered scopes.
+#[tokio::test]
+async fn oauth_setup_credentials_appends_offline_access_when_as_advertises_it() {
+    let mock = MockOAuthServer::start().await;
+    mock.set_prm_scopes(vec!["openid".into()]).await;
+    mock.set_as_scopes(vec!["openid".into(), "offline_access".into()])
+        .await;
+    mock.set_dcr_response(common::mock_oauth_server::DcrResponseMode::Error(
+        axum::http::StatusCode::BAD_REQUEST,
+        "registration disabled".into(),
+    ))
+    .await;
+    let (addr, _handle) = start_setup_server().await;
+    let client = reqwest::Client::new();
+
+    let body: Value = client
+        .post(format!("http://{}/api/oauth/setup", addr))
+        .json(&json!({ "name": "manual-offline", "url": mock.base_url() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let setup_id: uuid::Uuid = body["session_id"]
+        .as_str()
+        .expect("session_id")
+        .parse()
+        .expect("valid setup UUID");
+
+    let resp = client
+        .post(format!(
+            "http://{}/api/oauth/setup/{}/credentials",
+            addr, setup_id
+        ))
+        .json(&json!({ "client_id": "manual-cid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let authorize_url = body["authorize_url"].as_str().expect("authorize_url");
+    assert_eq!(
+        authorize_scope(authorize_url).as_deref(),
+        Some("openid offline_access")
     );
 }
