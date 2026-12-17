@@ -295,7 +295,7 @@ When an MCP server publishes RFC 9728 protected-resource metadata, Relay sends i
 
 ### OAuth scope selection
 
-When an `oauth` endpoint omits `scopes`, Relay requests the protected resource's RFC 9728 `scopes_supported` (or omits the `scope` parameter when none are advertised). On just-in-time `401` sign-in for HTTP endpoints, Relay requests the `scope` named in the server's `WWW-Authenticate` challenge first, falling back to the protected resource's `scopes_supported`. Whenever auto-discovered scopes are non-empty and the authorization server advertises `offline_access` in its `scopes_supported`, Relay automatically appends `offline_access` so refresh tokens are issued; explicitly configured `scopes` are always sent verbatim.
+When an `oauth` endpoint omits `scopes`, Relay requests the protected resource's RFC 9728 `scopes_supported` (or omits the `scope` parameter when none are advertised). On just-in-time `401` sign-in for HTTP endpoints, Relay requests the `scope` named in the server's `WWW-Authenticate` challenge first, falling back to the protected resource's `scopes_supported`. Whenever auto-discovered scopes are non-empty and the authorization server advertises `offline_access` in its `scopes_supported`, Relay automatically appends `offline_access` so refresh tokens are issued; explicitly configured `scopes` are requested without automatic `offline_access` addition (and on re-authorization are unioned with any previously granted scopes so existing access is preserved).
 
 ### OAuth self-healing
 
