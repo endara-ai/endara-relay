@@ -1951,8 +1951,11 @@ async fn oauth_start_inner(
     // persisted TokenSet, so re-authorizing for more access never drops scopes
     // the user already granted. First login (no prior token) is unchanged.
     let configured_scope = scopes.map(|s| s.join(" "));
-    let requested_scope =
-        crate::token_manager::requested_scope(configured_scope.as_deref(), &resource_hints.scopes);
+    let requested_scope = crate::token_manager::requested_scope(
+        configured_scope.as_deref(),
+        &resource_hints.scopes,
+        &discovered_scopes,
+    );
     let prior_scope = if let Some(ref tm) = state.token_manager {
         tm.load(&name).await.ok().flatten().and_then(|t| t.scope)
     } else {
@@ -3337,6 +3340,7 @@ async fn oauth_setup(
             s.issuer = Some(disc.issuer.clone());
             s.resource = resource.clone();
             s.resource_scopes = resource_scopes.clone();
+            s.as_scopes = discovered_scopes.clone();
         })
         .await;
 
@@ -3477,8 +3481,11 @@ async fn oauth_setup(
 
             // Scope accumulation: union any previously-granted scopes (from a
             // persisted TokenSet for this name) with the requested scopes.
-            let requested_scope =
-                crate::token_manager::requested_scope(scopes_str.as_deref(), &resource_scopes);
+            let requested_scope = crate::token_manager::requested_scope(
+                scopes_str.as_deref(),
+                &resource_scopes,
+                &discovered_scopes,
+            );
             let prior_scope = if let Some(ref tm) = state.token_manager {
                 tm.load(&body.name)
                     .await
@@ -3590,7 +3597,11 @@ async fn oauth_setup_credentials(
             (
                 s.authorization_endpoint.clone(),
                 s.token_endpoint.clone(),
-                crate::token_manager::requested_scope(s.scopes.as_deref(), &s.resource_scopes),
+                crate::token_manager::requested_scope(
+                    s.scopes.as_deref(),
+                    &s.resource_scopes,
+                    &s.as_scopes,
+                ),
                 s.name.clone(),
                 s.issuer.clone(),
                 s.resource.clone(),
@@ -11604,28 +11615,46 @@ command = "echo"
 
     /// Re-authorize of an existing endpoint (`oauth_server_url` set, as Add
     /// Server persists it): with no configured scopes the authorize URL
-    /// requests the resource's advertised scopes; configured scopes win.
-    async fn oauth_start_scope_for(configured: Option<Vec<String>>) -> Option<String> {
-        async fn prm(headers: axum::http::HeaderMap) -> Json<Value> {
-            let host = headers.get("host").unwrap().to_str().unwrap();
-            Json(serde_json::json!({
-                "resource": format!("http://{host}/mcp"),
-                "authorization_servers": [format!("http://{host}")],
-                "scopes_supported": ["mcp:read", "mcp:write"],
-            }))
-        }
-        async fn well_known(headers: axum::http::HeaderMap) -> Json<Value> {
-            Json(serde_json::json!({
-                "issuer": mock_issuer(&headers),
-                "authorization_endpoint": "http://example.test/auth",
-                "token_endpoint": "http://example.test/token",
-                "code_challenge_methods_supported": ["S256"],
-                "scopes_supported": ["mcp:read", "mcp:write", "admin"],
-            }))
-        }
+    /// requests the resource's advertised scopes (plus `offline_access` when
+    /// advertised by the AS); configured scopes win verbatim.
+    async fn oauth_start_scope_for_with_metadata(
+        configured: Option<Vec<String>>,
+        prm_scopes: Vec<&'static str>,
+        as_scopes: Vec<&'static str>,
+    ) -> Option<String> {
         let router = Router::new()
-            .route("/.well-known/oauth-protected-resource/mcp", get(prm))
-            .route("/.well-known/oauth-authorization-server", get(well_known));
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(move |headers: axum::http::HeaderMap| {
+                    let prm_scopes = prm_scopes.clone();
+                    async move {
+                        let host = headers.get("host").unwrap().to_str().unwrap();
+                        let mut doc = serde_json::json!({
+                            "resource": format!("http://{host}/mcp"),
+                            "authorization_servers": [format!("http://{host}")],
+                        });
+                        if !prm_scopes.is_empty() {
+                            doc["scopes_supported"] = serde_json::json!(prm_scopes);
+                        }
+                        Json(doc)
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(move |headers: axum::http::HeaderMap| {
+                    let as_scopes = as_scopes.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "issuer": mock_issuer(&headers),
+                            "authorization_endpoint": "http://example.test/auth",
+                            "token_endpoint": "http://example.test/token",
+                            "code_challenge_methods_supported": ["S256"],
+                            "scopes_supported": as_scopes,
+                        }))
+                    }
+                }),
+            );
         let (base_url, _server) = spawn_mock_as(router).await;
 
         let (state, _flow_mgr) = test_state_oauth_start("ep1", &base_url, None);
@@ -11651,6 +11680,15 @@ command = "echo"
             .map(|(_, v)| v.into_owned())
     }
 
+    async fn oauth_start_scope_for(configured: Option<Vec<String>>) -> Option<String> {
+        oauth_start_scope_for_with_metadata(
+            configured,
+            vec!["mcp:read", "mcp:write"],
+            vec!["mcp:read", "mcp:write", "admin"],
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn oauth_start_without_scopes_requests_resource_scopes() {
         assert_eq!(
@@ -11666,6 +11704,43 @@ command = "echo"
                 .await
                 .as_deref(),
             Some("custom")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_start_appends_offline_access_for_auto_discovered_scopes() {
+        assert_eq!(
+            oauth_start_scope_for_with_metadata(
+                None,
+                vec!["openid"],
+                vec!["openid", "email", "offline_access"],
+            )
+            .await
+            .as_deref(),
+            Some("openid offline_access")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_start_configured_scopes_do_not_append_offline_access() {
+        assert_eq!(
+            oauth_start_scope_for_with_metadata(
+                Some(vec!["openid".into()]),
+                vec!["openid"],
+                vec!["openid", "offline_access"],
+            )
+            .await
+            .as_deref(),
+            Some("openid")
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_start_empty_prm_omits_scope_even_when_as_advertises_offline_access() {
+        assert_eq!(
+            oauth_start_scope_for_with_metadata(None, vec![], vec!["openid", "offline_access"],)
+                .await,
+            None
         );
     }
 

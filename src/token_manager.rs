@@ -145,13 +145,36 @@ pub fn dcr_issuer_allows_reuse(stored: Option<&str>, current: Option<&str>) -> b
     }
 }
 
-/// The scope to request: the user's configured scope when set, otherwise the
-/// protected resource's advertised `scopes_supported` (MCP authorization
-/// spec, scope selection). Empty means "send no `scope`".
-pub fn requested_scope(configured: Option<&str>, resource_scopes: &[String]) -> String {
+/// Append `offline_access` to an auto-discovered scope string when the
+/// authorization server advertises `offline_access` in its `scopes_supported`.
+///
+/// Leaves an empty scope string empty so we never turn an omitted `scope`
+/// parameter (server default) into `scope=offline_access`. Deduplicates when
+/// `offline_access` is already present.
+pub fn with_offline_access(scope: &str, as_scopes: &[String]) -> String {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if as_scopes.iter().any(|s| s == "offline_access") {
+        merge_scopes(Some(trimmed), "offline_access")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The scope to request: the user's configured scope verbatim when set,
+/// otherwise the protected resource's advertised `scopes_supported` (MCP
+/// authorization spec, scope selection) with `offline_access` appended when
+/// the authorization server advertises it. Empty means "send no `scope`".
+pub fn requested_scope(
+    configured: Option<&str>,
+    resource_scopes: &[String],
+    as_scopes: &[String],
+) -> String {
     match configured.map(str::trim) {
         Some(c) if !c.is_empty() => c.to_string(),
-        _ => resource_scopes.join(" "),
+        _ => with_offline_access(&resource_scopes.join(" "), as_scopes),
     }
 }
 
@@ -1173,24 +1196,101 @@ mod tests {
         assert!(dcr_issuer_allows_reuse(Some("https://a.example"), None));
     }
 
-    // --- requested_scope() tests ---
+    // --- requested_scope() and with_offline_access() tests ---
 
     #[test]
     fn requested_scope_prefers_configured() {
         let prm = vec!["mcp:read".to_string(), "mcp:write".to_string()];
-        assert_eq!(requested_scope(Some("custom"), &prm), "custom");
+        let as_scopes = vec![
+            "mcp:read".to_string(),
+            "mcp:write".to_string(),
+            "offline_access".to_string(),
+        ];
+        // Explicitly configured scopes win verbatim even when the AS advertises
+        // `offline_access` (static clients may not be permitted to request it).
+        assert_eq!(requested_scope(Some("custom"), &prm, &as_scopes), "custom");
     }
 
     #[test]
     fn requested_scope_falls_back_to_resource_scopes() {
         let prm = vec!["mcp:read".to_string(), "mcp:write".to_string()];
-        assert_eq!(requested_scope(None, &prm), "mcp:read mcp:write");
-        assert_eq!(requested_scope(Some("  "), &prm), "mcp:read mcp:write");
+        let as_scopes = vec!["mcp:read".to_string(), "mcp:write".to_string()];
+        assert_eq!(
+            requested_scope(None, &prm, &as_scopes),
+            "mcp:read mcp:write"
+        );
+        assert_eq!(
+            requested_scope(Some("  "), &prm, &as_scopes),
+            "mcp:read mcp:write"
+        );
+    }
+
+    #[test]
+    fn requested_scope_appends_offline_access_when_as_advertises_it() {
+        let prm = vec!["openid".to_string()];
+        let as_scopes = vec![
+            "openid".to_string(),
+            "email".to_string(),
+            "offline_access".to_string(),
+        ];
+        assert_eq!(
+            requested_scope(None, &prm, &as_scopes),
+            "openid offline_access"
+        );
+        assert_eq!(
+            requested_scope(Some("   "), &prm, &as_scopes),
+            "openid offline_access"
+        );
+    }
+
+    #[test]
+    fn requested_scope_deduplicates_offline_access_when_prm_already_lists_it() {
+        let prm = vec!["read".to_string(), "offline_access".to_string()];
+        let as_scopes = vec!["read".to_string(), "offline_access".to_string()];
+        assert_eq!(
+            requested_scope(None, &prm, &as_scopes),
+            "read offline_access"
+        );
+    }
+
+    #[test]
+    fn requested_scope_does_not_inject_offline_access_into_empty_resource_scopes() {
+        let as_scopes = vec!["openid".to_string(), "offline_access".to_string()];
+        assert_eq!(requested_scope(None, &[], &as_scopes), "");
+        assert_eq!(requested_scope(None, &["  ".to_string()], &as_scopes), "");
+    }
+
+    #[test]
+    fn requested_scope_requires_exact_offline_access_token_match() {
+        let prm = vec!["openid".to_string()];
+        let as_scopes = vec![
+            "openid".to_string(),
+            "my_offline_access".to_string(),
+            "OFFLINE_ACCESS".to_string(),
+        ];
+        assert_eq!(requested_scope(None, &prm, &as_scopes), "openid");
     }
 
     #[test]
     fn requested_scope_empty_when_nothing_known() {
-        assert_eq!(requested_scope(None, &[]), "");
+        assert_eq!(requested_scope(None, &[], &[]), "");
+    }
+
+    #[test]
+    fn with_offline_access_handles_empty_dedup_and_absent() {
+        let with = vec!["openid".to_string(), "offline_access".to_string()];
+        let without = vec!["openid".to_string()];
+        assert_eq!(
+            with_offline_access("files:read", &with),
+            "files:read offline_access"
+        );
+        assert_eq!(
+            with_offline_access("files:read offline_access", &with),
+            "files:read offline_access"
+        );
+        assert_eq!(with_offline_access("files:read", &without), "files:read");
+        assert_eq!(with_offline_access("", &with), "");
+        assert_eq!(with_offline_access("   ", &with), "");
     }
 
     // --- merge_scopes() tests ---
