@@ -144,7 +144,7 @@ listen_ips = ["100.101.102.103"]  # Optional — extra private-scope IPs the MCP
 # STDIO endpoint — spawns a child process
 [[endpoints]]
 name = "github"                   # Required — unique name, used as tool prefix
-transport = "stdio"               # Required — "stdio", "sse", or "http"
+transport = "stdio"               # Required — "stdio", "sse", "http", or "oauth"
 command = "npx"                   # Required for stdio — command to run
 args = ["-y", "@modelcontextprotocol/server-github"]  # Optional — command arguments
 env = { GITHUB_TOKEN = "$GITHUB_TOKEN" }              # Optional — environment variables
@@ -179,6 +179,7 @@ transport = "oauth"
 url = "https://drivemcp.googleapis.com/mcp/v1"
 oauth_server_url = "https://accounts.google.com"
 client_id = "$GOOGLE_CLIENT_ID"
+# scopes = ["read", "write"]      # Optional — omit to auto-discover from server metadata
 server_type_override = "google-drive"  # Optional — overrides upstream-derived server_type
 
 # Enterprise-Managed Authorization (EMA) — authenticate an endpoint through
@@ -251,7 +252,7 @@ Environment variables in `env` maps are resolved at startup:
 - At least one endpoint must be configured
 - Endpoint names must be unique and non-empty
 - `stdio` transport requires a `command` field
-- `sse` and `http` transports require a `url` field
+- `sse`, `http`, and `oauth` transports require a `url` field
 
 ---
 
@@ -291,6 +292,10 @@ If a STDIO server process dies unexpectedly, Relay respawns it automatically wit
 ### OAuth resource indicators
 
 When an MCP server publishes RFC 9728 protected-resource metadata, Relay sends its `resource` as the RFC 8707 resource indicator on the authorize request, the code exchange and every refresh, as the MCP authorization spec requires. Strict servers such as Product Hunt reject sign-ins without it. The indicator is only sent when it identifies the endpoint being authorized (same origin, same or parent path), so a server cannot obtain a token minted for another service.
+
+### OAuth scope selection
+
+When an `oauth` endpoint omits `scopes`, Relay requests the protected resource's RFC 9728 `scopes_supported` (or omits the `scope` parameter when none are advertised). On just-in-time `401` sign-in for HTTP endpoints, Relay requests the `scope` named in the server's `WWW-Authenticate` challenge first, falling back to the protected resource's `scopes_supported`. Whenever auto-discovered scopes are non-empty and the authorization server advertises `offline_access` in its `scopes_supported`, Relay automatically appends `offline_access` so refresh tokens are issued; explicitly configured `scopes` are requested without automatic `offline_access` addition (and on re-authorization are unioned with any previously granted scopes so existing access is preserved).
 
 ### OAuth self-healing
 
